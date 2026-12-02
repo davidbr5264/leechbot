@@ -179,8 +179,11 @@ fetch() {
 bootstrap() {
  (( ! FORCE_DOWNLOAD )) && [[ -n "$SRC_DIR" && -f "$SRC_DIR/bot/main.py" ]] && return 0
  local url="$SOURCE_URL"
- [[ -z "$url" && -f "$INSTALL_DIR/.source" ]] && url="$(sed -n 's/^LEECHBOT_URL=//p' "$INSTALL_DIR/.source" | tail -n1)"
- [[ -n "$url" ]] || url="https://raw.githubusercontent.com/${REPO}/${REF}/leechbot.zip"
+ if [[ -z "$url" && -f "$INSTALL_DIR/.source" ]]; then
+  url="$(sed -n 's/^LEECHBOT_URL=//p' "$INSTALL_DIR/.source" | tail -n1)"
+  [[ "$url" == file://* && ! -f "${url#file://}" ]] && url=""
+ fi
+ [[ -n "$url" ]] || url="https://github.com/${REPO}/archive/${REF}.tar.gz"
 
  step "Downloading the leech bot"
  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
