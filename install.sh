@@ -119,7 +119,7 @@ do_uninstall() {
 }
 
 env_get() {
-  local v=""; [[ -f "$ENV_FILE" ]] && v="$(sed -n "s/^$1=//p" "$ENV_FILE" | tail -n1)"
+  local v=""; [[ -f "$ENV_FILE" ]] && v="$(sed -n "s/^$1=//p" "$ENV_FILE" 2>/dev/null | tail -n1)"
   case "$v" in
     your_api_hash|*your-bot-token*|*your_bot_token*) v="" ;;
     123456|123456789) grep -qE 'your_api_hash|your-bot-token' "$ENV_FILE" 2>/dev/null && v="" ;;
