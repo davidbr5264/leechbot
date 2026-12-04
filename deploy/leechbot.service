@@ -1,0 +1,32 @@
+[Unit]
+Description=Telegram leech bot
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=leechbot
+WorkingDirectory=/opt/leechbot
+EnvironmentFile=/opt/leechbot/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONOPTIMIZE=1
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=65536
+Environment=MALLOC_TRIM_THRESHOLD_=65536
+ExecStart=/opt/leechbot/venv/bin/python -O -m bot.main
+Restart=always
+RestartSec=5
+
+MemoryHigh=450M
+MemoryMax=600M
+Nice=5
+OOMScoreAdjust=-100
+OOMPolicy=continue
+TasksMax=128
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
