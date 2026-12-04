@@ -1,4 +1,4 @@
-"""Single-worker job queue with selective cancellation, album batching, and throttled progress updates."""
+"""Single-worker job queue with selective cancellation, job-scoped MTProto sessions, and live cancel buttons."""
 import asyncio
 import contextlib
 import itertools
@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import config, net, system, tg_api, uploader, ytdlp
-from .utils import JobError, esc, human_size, human_time, safe_edit, trim_memory, wipe
+from .utils import JobError, esc, free_space, human_size, human_time, safe_edit, trim_memory, wipe
 
 log = logging.getLogger("leechbot")
 
@@ -36,8 +36,10 @@ def _transfer_text(label: str, current: int, total: int, elapsed: float) -> str:
 
 
 class Progress:
-    def __init__(self, msg: tg_api.BotMessage):
+    def __init__(self, msg: tg_api.BotMessage, job_id: int):
         self.msg = msg
+        self.job_id = job_id
+        self.cancelable = True
         self.prefix = ""
         self.upload_label = "⬆️ <b>Uploading</b>"
         self._stage = None
@@ -47,8 +49,11 @@ class Progress:
     def begin_item(self, prefix: str) -> None:
         self.prefix, self.upload_label, self._stage = prefix, "⬆️ <b>Uploading</b>", None
 
+    def _buttons(self) -> list[list[tuple[str, str]]] | None:
+        return [[("✖ Cancel", f"jcancel:{self.job_id}")]] if self.cancelable else None
+
     async def edit(self, text: str) -> None:
-        await safe_edit(self.msg, self.prefix + text)
+        await safe_edit(self.msg, self.prefix + text, buttons=self._buttons())
 
     async def _tick(self, stage: str, current: float, total: float, render) -> None:
         now = time.monotonic()
@@ -86,7 +91,7 @@ class Job:
     native_audio: bool = False
     batch: bool = False
     playlist: ytdlp.PlaylistInfo | None = None
-    tg_file_id: str | None = None
+    tg_msg_id: int = 0
     tg_file_size: int = 0
 
 
@@ -111,13 +116,22 @@ def is_full() -> bool:
     return len(_pending_jobs) >= config.MAX_QUEUE
 
 
+def next_job_id() -> int:
+    return next(_ids)
+
+
 def queue_text() -> str:
     ahead = len(_pending_jobs) + (active is not None)
     return f"⏳ <b>Queued</b> · Position <code>#{ahead + 1}</code>" if ahead else "🚀 <b>Starting…</b>"
 
 
-def submit(kind: str, url: str, chat_id: int, msg: tg_api.BotMessage, **options) -> Job:
-    job = Job(next(_ids), kind, url, chat_id, msg, **options)
+def cancel_button(job_id: int) -> list[list[tuple[str, str]]]:
+    return [[("✖ Cancel", f"jcancel:{job_id}")]]
+
+
+def submit(kind: str, url: str, chat_id: int, msg: tg_api.BotMessage, *, job_id: int | None = None, **options) -> Job:
+    jid = job_id if job_id is not None else next(_ids)
+    job = Job(jid, kind, url, chat_id, msg, **options)
     _pending_jobs.append(job)
     _wakeup.set()
     return job
@@ -131,6 +145,16 @@ async def remove_queued(job_id: int) -> bool:
             job.msg.delete_after(config.AUTO_DELETE_NOTICE_DELAY)
             return True
     return False
+
+
+async def cancel_by_id(job_id: int) -> str:
+    """Cancel either the active job or a queued job matching job_id. Returns 'active', 'queued', or ''."""
+    if active is not None and active.id == job_id and _task is not None and not _task.done():
+        _task.cancel()
+        return "active"
+    if await remove_queued(job_id):
+        return "queued"
+    return ""
 
 
 async def cancel(clear_queue: bool) -> tuple[bool, int]:
@@ -147,41 +171,54 @@ async def cancel(clear_queue: bool) -> tuple[bool, int]:
     return running, dropped
 
 
-async def _deliver(job: Job, url: str, dest: Path, prog: Progress, scratch: Path) -> bool:
+async def _deliver(job: Job, url: str, dest: Path, prog: Progress, scratch: Path,
+                   session: uploader.MtprotoSession) -> bool:
     if job.kind == "tg_file":
-        if not job.tg_file_id:
-            raise JobError("Missing Telegram file reference.")
+        if not job.tg_msg_id:
+            raise JobError("Missing Telegram message reference.")
         raw_name = job.name or job.url or "telegram_file"
         dest_file = dest / raw_name
         await prog.edit("⬇️ <b>Fetching from Telegram…</b>")
-        await tg_api.download_bot_file(job.tg_file_id, dest_file, config.BOT_API_MAX_DOWNLOAD)
-        await uploader.send(job.chat_id, dest_file, prog, job.as_document, convert=not job.as_document)
+        await uploader.download_tg_media(job.chat_id, job.tg_msg_id, dest_file, prog, session=session)
+        await uploader.send(
+            job.chat_id, dest_file, prog, job.as_document,
+            convert=not job.as_document, session=session,
+        )
         return False
     if job.kind != "ytdl":
-        await uploader.send(job.chat_id, await net.download(url, dest, job.name, prog.download), prog, job.as_document)
+        await uploader.send(
+            job.chat_id, await net.download(url, dest, job.name, prog.download),
+            prog, job.as_document, session=session,
+        )
         return False
     path, cover, was_playlist = await ytdlp.download(
         url, dest, prog.download, on_status=prog.edit,
         audio=job.audio, native_audio=job.native_audio, scratch=scratch,
     )
-    await uploader.send(job.chat_id, path, prog, job.as_document, convert=True, cover=cover)
+    await uploader.send(job.chat_id, path, prog, job.as_document, convert=True, cover=cover, session=session)
     return was_playlist
 
 
-async def _flush_batch(job: Job, prog: Progress, batch_items: list[tuple[Path, str, dict | None, Path | None, Path]]) -> None:
+async def _flush_batch(job: Job, prog: Progress,
+                       batch_items: list[tuple[Path, str, dict | None, Path | None, Path]],
+                       session: uploader.MtprotoSession) -> None:
     if not batch_items:
         return
     prog.upload_label = f"⬆️ <b>Uploading Album ({len(batch_items)} items)</b>"
     try:
-        await uploader.send_album(job.chat_id, [(p, k, m, t) for p, k, m, t, _d in batch_items], prog)
+        await uploader.send_album(
+            job.chat_id, [(p, k, m, t) for p, k, m, t, _d in batch_items],
+            prog, session=session,
+        )
     finally:
         for _p, _k, _m, _t, d in batch_items:
             wipe(d)
         batch_items.clear()
 
 
-async def _process_playlist(job: Job, workdir: Path, prog: Progress) -> str:
+async def _process_playlist(job: Job, workdir: Path, prog: Progress, session: uploader.MtprotoSession) -> str:
     info = job.playlist
+    assert info is not None
     n = len(info.entries)
     sent, failed, stopped = 0, [], ""
     batch_items: list[tuple[Path, str, dict | None, Path | None, Path]] = []
@@ -203,16 +240,19 @@ async def _process_playlist(job: Job, workdir: Path, prog: Progress) -> str:
                 size = prepared_path.stat().st_size
                 if size <= config.MAX_FILE_SIZE:
                     if batch_items and ((batch_items[0][1] == "audio") != (kind == "audio") or len(batch_items) >= 10):
-                        await _flush_batch(job, prog, batch_items)
+                        await _flush_batch(job, prog, batch_items, session)
                     batch_items.append((prepared_path, kind, meta, thumb, item_dir))
                     keep_dir = True
                     if len(batch_items) >= 10:
-                        await _flush_batch(job, prog, batch_items)
+                        await _flush_batch(job, prog, batch_items, session)
                 else:
-                    await _flush_batch(job, prog, batch_items)
-                    await uploader.send(job.chat_id, prepared_path, prog, job.as_document, convert=False, cover=cover)
+                    await _flush_batch(job, prog, batch_items, session)
+                    await uploader.send(
+                        job.chat_id, prepared_path, prog, job.as_document,
+                        convert=False, cover=cover, session=session,
+                    )
             else:
-                await _deliver(job, url, item_dir, prog, workdir / ".scratch")
+                await _deliver(job, url, item_dir, prog, workdir / ".scratch", session)
             sent += 1
         except Exception as e:
             if not isinstance(e, JobError):
@@ -225,7 +265,7 @@ async def _process_playlist(job: Job, workdir: Path, prog: Progress) -> str:
             if not keep_dir:
                 wipe(item_dir)
 
-    await _flush_batch(job, prog, batch_items)
+    await _flush_batch(job, prog, batch_items, session)
     prog.begin_item("")
     if sent == n:
         return ""
@@ -246,29 +286,35 @@ async def _process_playlist(job: Job, workdir: Path, prog: Progress) -> str:
 async def _process(job: Job) -> None:
     workdir = config.DOWNLOAD_DIR / f"job_{job.id}"
     workdir.mkdir(parents=True, exist_ok=True)
-    prog = Progress(job.msg)
+    prog = Progress(job.msg, job.id)
     try:
-        if job.playlist:
-            report = await _process_playlist(job, workdir, prog)
-        else:
-            was_playlist = await _deliver(job, job.url, workdir, prog, workdir / ".scratch")
-            report = "ℹ️ <i>Playlist link detected — only the first item was downloaded.</i>" if was_playlist else ""
+        async with uploader.MtprotoSession() as session:
+            if job.playlist:
+                report = await _process_playlist(job, workdir, prog, session)
+            else:
+                was_playlist = await _deliver(job, job.url, workdir, prog, workdir / ".scratch", session)
+                report = "ℹ️ <i>Playlist link detected — only the first item was downloaded.</i>" if was_playlist else ""
+        prog.cancelable = False
         if report:
             await prog.edit(report)
             job.msg.delete_after(config.AUTO_DELETE_STATUS_DELAY)
         else:
             await job.msg.delete()
     except asyncio.CancelledError:
+        prog.cancelable = False
         await prog.edit("♻️ <b>Bot Restarting</b>\n<i>Please send your link again in a moment.</i>" if _stopping else "✖ <b>Cancelled</b>")
         job.msg.delete_after(config.AUTO_DELETE_NOTICE_DELAY)
     except JobError as e:
+        prog.cancelable = False
         msg_str = str(e)
         await prog.edit(f"❌ {msg_str}" if msg_str.startswith("<b>") else f"❌ <b>Error</b>\n{esc(msg_str)}")
         job.msg.delete_after(config.AUTO_DELETE_ERROR_DELAY)
     except MemoryError:
+        prog.cancelable = False
         await prog.edit(f"❌ {system.OOM_MESSAGE}")
         job.msg.delete_after(config.AUTO_DELETE_ERROR_DELAY)
     except Exception as e:
+        prog.cancelable = False
         log.exception("job %s failed", job.id)
         await prog.edit(f"❌ <b>{esc(type(e).__name__)}</b>\n<code>{esc(str(e)[:300])}</code>")
         job.msg.delete_after(config.AUTO_DELETE_ERROR_DELAY)
@@ -307,7 +353,7 @@ async def stop() -> None:
     _stopping = True
     if _task is not None:
         _task.cancel()
-        await asyncio.wait({_task}, timeout=5)
+        await asyncio.wait({_task}, timeout=6)
     if _worker is not None:
         _worker.cancel()
 

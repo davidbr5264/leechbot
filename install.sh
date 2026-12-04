@@ -293,8 +293,24 @@ main() {
  command -v curl >/dev/null 2>&1 || run "$PM" install -y -q curl
  run_try "$PM" install -y -q ffmpeg-free || run_try "$PM" install -y -q ffmpeg || warn "ffmpeg missing" ;;
  esac
- PY="$(command -v python3)" || die "python3 not found."
- "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || die "Python 3.10+ required."
+ PY=""
+ for cand in python3 python3.13 python3.12 python3.11; do
+  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+   PY="$(command -v "$cand")"; break
+  fi
+ done
+ if [[ -z "$PY" ]]; then
+  case "$PM" in
+   apt) run_try "${APT[@]}" install -y -qq --no-install-recommends python3.11 python3.11-venv || true ;;
+   dnf|yum) run_try "$PM" install -y -q python3.11 || true ;;
+  esac
+  for cand in python3.13 python3.12 python3.11 python3; do
+   if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+    PY="$(command -v "$cand")"; break
+   fi
+  done
+ fi
+ [[ -n "$PY" ]] || die "Python 3.11+ is required (upstream yt-dlp requires Python >= 3.11)."
  (( TOKEN_DEFERRED )) && check_token
 
  step "Service user and files"

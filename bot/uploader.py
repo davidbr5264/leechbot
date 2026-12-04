@@ -1,5 +1,6 @@
-"""On-demand Telethon MTProto uploader for single files (up to 2 GB, or split parts) and multi-item albums."""
+"""Job-scoped Telethon MTProto worker for parallel uploads (up to 2 GB), albums, and 2 GB TG downloads."""
 import asyncio
+import contextlib
 import io
 import json
 import math
@@ -48,33 +49,103 @@ class FileWindow(io.RawIOBase):
         super().close()
 
 
-async def _upload_via_mtproto(spec: dict, prog) -> None:
-    """Spawn Telethon for the duration of an MTProto upload so idle RAM stays ~15 MB."""
-    await system.wait_for_memory(80, on_wait=prog.edit)
-    cmd = [sys.executable, "-m", "bot.mtproto_worker"]
-    err_lines: list[str] = []
-    async with system.running(cmd, stdin=asyncio.subprocess.PIPE) as proc:
-        assert proc.stdin is not None
-        proc.stdin.write(json.dumps(spec).encode("utf-8"))
-        await proc.stdin.drain()
-        proc.stdin.close()
-        async for raw in proc.stdout:
-            line = raw.decode(errors="replace").strip()
-            if line.startswith("PROG "):
-                parts = line.split()
-                if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
-                    await prog.upload(int(parts[1]), int(parts[2]))
-            elif line.startswith("PART "):
-                parts = line.split()
-                if len(parts) == 3:
-                    prog.upload_label = f"⬆️ <b>Uploading Part {parts[1]}/{parts[2]}</b>"
-            elif line:
-                err_lines.append(line[:300])
-        rc = await proc.wait()
-    if system.oom_killed(rc):
-        raise JobError(system.OOM_MESSAGE, fatal=True)
-    if rc != 0:
-        raise JobError(f"Telegram MTProto upload failed: {err_lines[-1] if err_lines else f'exit code {rc}'}")
+class MtprotoSession:
+    """Keeps a single Telethon subprocess alive across a job (e.g. a playlist), then exits cleanly."""
+
+    def __init__(self) -> None:
+        self._proc: asyncio.subprocess.Process | None = None
+        self._lock = asyncio.Lock()
+
+    async def __aenter__(self) -> "MtprotoSession":
+        return self
+
+    async def __aexit__(self, *_exc) -> None:
+        await self.close()
+
+    async def _ensure_started(self, prog) -> asyncio.subprocess.Process:
+        if self._proc is not None and self._proc.returncode is None:
+            return self._proc
+        await system.wait_for_memory(80, on_wait=prog.edit if prog else None)
+        self._proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "bot.mtproto_worker",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            limit=1 << 20,
+            preexec_fn=system._child_setup,
+        )
+        return self._proc
+
+    async def close(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None or proc.returncode is not None:
+            return
+        with contextlib.suppress(Exception):
+            if proc.stdin is not None and not proc.stdin.is_closing():
+                proc.stdin.write(b'{"cmd":"quit"}\n')
+                await proc.stdin.drain()
+                proc.stdin.close()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+
+    async def run(self, spec: dict, prog, *, is_download: bool = False) -> None:
+        async with self._lock:
+            proc = await self._ensure_started(prog)
+            assert proc.stdin is not None and proc.stdout is not None
+            err_lines: list[str] = []
+            try:
+                proc.stdin.write((json.dumps(spec) + "\n").encode("utf-8"))
+                await proc.stdin.drain()
+                while True:
+                    raw = await proc.stdout.readline()
+                    if not raw:
+                        rc = await proc.wait()
+                        self._proc = None
+                        if system.oom_killed(rc):
+                            raise JobError(system.OOM_MESSAGE, fatal=True)
+                        detail = err_lines[-1] if err_lines else f"exit code {rc}"
+                        raise JobError(f"Telegram MTProto transfer failed: {detail}")
+                    line = raw.decode(errors="replace").strip()
+                    if line == "DONE":
+                        return
+                    if line.startswith("ERR "):
+                        await self.close()
+                        raise JobError(f"Telegram MTProto transfer failed: {line[4:300]}")
+                    if line.startswith("PROG "):
+                        parts = line.split()
+                        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                            if is_download:
+                                await prog.download(int(parts[1]), int(parts[2]))
+                            else:
+                                await prog.upload(int(parts[1]), int(parts[2]))
+                    elif line.startswith("PART "):
+                        parts = line.split()
+                        if len(parts) == 3:
+                            prog.upload_label = f"⬆️ <b>Uploading Part {parts[1]}/{parts[2]}</b>"
+                    elif line:
+                        err_lines.append(line[:300])
+            except BaseException:
+                await self.close()
+                raise
+
+
+async def _exec_spec(spec: dict, prog, session: MtprotoSession | None = None, *, is_download: bool = False) -> None:
+    if session is not None:
+        await session.run(spec, prog, is_download=is_download)
+    else:
+        async with MtprotoSession() as temp:
+            await temp.run(spec, prog, is_download=is_download)
 
 
 def classify_media(path: Path, meta: dict | None) -> str:
@@ -103,8 +174,17 @@ async def prepare_for_send(path: Path, as_document: bool = False, *, convert: bo
     return path, kind, meta, thumb_path
 
 
+async def download_tg_media(chat_id: int, message_id: int, dest: Path, prog,
+                            session: MtprotoSession | None = None) -> Path:
+    """Download incoming Telegram media up to 2 GB via MTProto."""
+    spec = {"kind": "download", "chat_id": chat_id, "message_id": message_id, "dest": str(dest)}
+    await _exec_spec(spec, prog, session, is_download=True)
+    return dest
+
+
 async def send(chat_id: int, path: Path, prog, as_document: bool = False, *,
-               convert: bool = False, cover: Path | None = None) -> None:
+               convert: bool = False, cover: Path | None = None,
+               session: MtprotoSession | None = None) -> None:
     path, kind, meta, thumb_path = await prepare_for_send(
         path, as_document, convert=convert, cover=cover, on_progress=prog.convert
     )
@@ -127,14 +207,15 @@ async def send(chat_id: int, path: Path, prog, as_document: bool = False, *,
                 "meta": meta or {},
                 "thumb": str(thumb_path) if thumb_path else None,
             }
-        await _upload_via_mtproto(spec, prog)
+        await _exec_spec(spec, prog, session)
 
 
-async def send_album(chat_id: int, items: list[tuple[Path, str, dict | None, Path | None]], prog) -> None:
-    """Upload 2..10 compatible items as a single Telegram media group."""
+async def send_album(chat_id: int, items: list[tuple[Path, str, dict | None, Path | None]], prog,
+                     session: MtprotoSession | None = None) -> None:
+    """Upload 2..10 compatible items as a single Telegram media group with per-item thumbnails."""
     if len(items) == 1:
         p, _k, _m, cover = items[0]
-        await send(chat_id, p, prog, convert=False, cover=cover)
+        await send(chat_id, p, prog, convert=False, cover=cover, session=session)
         return
     spec = {
         "chat_id": chat_id,
@@ -149,4 +230,4 @@ async def send_album(chat_id: int, items: list[tuple[Path, str, dict | None, Pat
             for p, kind, meta, thumb in items
         ],
     }
-    await _upload_via_mtproto(spec, prog)
+    await _exec_spec(spec, prog, session)

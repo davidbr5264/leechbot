@@ -283,20 +283,29 @@ def _trim(url: str) -> str:
     return url
 
 
-def extract_urls(text: str, extra_urls: list[str] | None = None) -> list[tuple[str, str | None, list[str]]]:
+def extract_urls(text: str, extra_urls: list[str] | None = None) -> list[tuple[str, str | None, list[str], str | None]]:
+    from .ytdlp import is_slice_spec
+
     found = [_trim(m.group(0)) for m in _URL_RE.finditer(text)]
     found += [u for u in (extra_urls or []) if isinstance(u, str) and u.lower().startswith(("http://", "https://"))]
     urls = list(dict.fromkeys(u for u in found if len(u) > 8))[: config.MAX_URLS_PER_MESSAGE]
     name: str | None = None
     flags: list[str] = []
+    slice_spec: str | None = None
     if len(urls) == 1 and (m := _SINGLE_LINE_RE.match(text)) and _trim(m.group(1)) == urls[0]:
         tail = (m.group(2) or "").splitlines()[0].strip() if m.group(2) else ""
         if tail:
             words = tail.split()
-            while words and words[-1].lower() in INLINE_FLAGS:
-                flags.append(words.pop().lower())
+            while words:
+                low = words[-1].lower()
+                if low in INLINE_FLAGS:
+                    flags.append(words.pop().lower())
+                elif slice_spec is None and is_slice_spec(words[-1]):
+                    slice_spec = words.pop()
+                else:
+                    break
             name = " ".join(words).strip() or None
-    return [(u, name if i == 0 else None, flags if i == 0 else []) for i, u in enumerate(urls)]
+    return [(u, name if i == 0 else None, flags if i == 0 else [], slice_spec if i == 0 else None) for i, u in enumerate(urls)]
 
 
 async def classify(url: str) -> tuple[str, Head | None]:

@@ -1,4 +1,4 @@
-"""yt-dlp subprocess wrapper for playlist probing and single-item downloads."""
+"""yt-dlp subprocess wrapper for streaming playlist probing, range slicing, and downloads."""
 import asyncio
 import contextlib
 import json
@@ -42,6 +42,7 @@ class PlaylistInfo:
     entries: list[tuple[str, str]]
     total: int
     mixed: bool
+    slice_label: str | None = None
 
 
 _LIST_PATH = re.compile(
@@ -49,6 +50,61 @@ _LIST_PATH = re.compile(
     r"|/@[^/]+(/(videos|shorts|streams|live|playlists|releases|podcasts))?/?$",
     re.IGNORECASE,
 )
+_SLICE_TOKEN_RE = re.compile(r"^(?:\d+-\d*|\d*-\d+|\d+)(?:,(?:\d+-\d*|\d*-\d+|\d+))*$")
+
+
+def is_slice_spec(token: str) -> bool:
+    """Return True if token is an inline playlist slice like '1-25', '10-', '-20', or '1,3,5-10'."""
+    if ("-" not in token and "," not in token) or not _SLICE_TOKEN_RE.fullmatch(token):
+        return False
+    for part in token.split(","):
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            if not lo_s and not hi_s:
+                return False
+            lo = int(lo_s) if lo_s else 1
+            hi = int(hi_s) if hi_s else None
+            if lo < 1 or (hi is not None and hi < lo):
+                return False
+        elif int(part) < 1:
+            return False
+    return True
+
+
+def parse_playlist_slice(spec: str) -> list[tuple[int, int | None]]:
+    ranges: list[tuple[int, int | None]] = []
+    for part in spec.split(","):
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            lo = int(lo_s) if lo_s else 1
+            hi = int(hi_s) if hi_s else None
+            ranges.append((lo, hi))
+        else:
+            idx = int(part)
+            ranges.append((idx, idx))
+    return ranges
+
+
+def apply_playlist_slice(info: PlaylistInfo, spec: str) -> PlaylistInfo:
+    ranges = parse_playlist_slice(spec)
+    n = len(info.entries)
+    selected: list[tuple[str, str]] = []
+    seen: set[int] = set()
+    for lo, hi in ranges:
+        end = n if hi is None else min(hi, n)
+        for idx in range(lo, end + 1):
+            if 1 <= idx <= n and idx not in seen:
+                seen.add(idx)
+                selected.append(info.entries[idx - 1])
+    if not selected:
+        raise JobError(f"Playlist range <code>{spec}</code> is out of bounds (playlist has <code>{n}</code> items).")
+    return PlaylistInfo(
+        title=info.title,
+        entries=selected,
+        total=info.total,
+        mixed=info.mixed,
+        slice_label=spec,
+    )
 
 
 def may_be_playlist(url: str) -> bool:
@@ -88,37 +144,53 @@ def _cookie_copy():
 
 
 async def probe_playlist(url: str) -> PlaylistInfo | None:
+    """Stream flat-playlist entries line-by-line so large channels/playlists don't buffer huge JSON blobs."""
     try:
         await assert_safe_url(url)
     except JobError:
         return None
+    entries: list[tuple[str, str]] = []
+    title = ""
+    declared_total = 0
+
     async with _probe_lock:
         await system.wait_for_memory()
         with _cookie_copy() as cookies:
             cmd = [
-                *_YTDLP_BASE, "--no-js-runtimes", "--no-cache-dir", "--flat-playlist", "-J",
+                *_YTDLP_BASE, "--no-js-runtimes", "--no-cache-dir", "--flat-playlist", "--dump-json",
                 *cookies, url,
             ]
-            try:
-                _, out = await system.capture(cmd, timeout=90)
-            except asyncio.TimeoutError:
-                return None
-    try:
-        data = json.loads(out)
-    except ValueError:
-        return None
-    if not isinstance(data, dict) or data.get("_type") != "playlist":
-        return None
-    entries = []
-    for e in data.get("entries") or []:
-        key = (e.get("ie_key") or "").lower() if isinstance(e, dict) else "playlist"
-        if "tab" not in key and "playlist" not in key and (u := _entry_url(e)):
-            entries.append((str(e.get("title") or e.get("id") or "video"), u))
+            async with system.running(cmd, stderr=asyncio.subprocess.DEVNULL) as proc:
+                assert proc.stdout is not None
+                deadline = time.monotonic() + 180
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        raw = await asyncio.wait_for(proc.stdout.readline(), timeout=min(45.0, remaining))
+                    except asyncio.TimeoutError:
+                        break
+                    if not raw:
+                        break
+                    try:
+                        item = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(item, dict):
+                        continue
+                    if not title:
+                        title = str(item.get("playlist_title") or item.get("playlist") or "")
+                    if not declared_total and isinstance(item.get("playlist_count"), int):
+                        declared_total = item["playlist_count"]
+                    key = (item.get("ie_key") or "").lower()
+                    if "tab" not in key and "playlist" not in key and (u := _entry_url(item)):
+                        entries.append((str(item.get("title") or item.get("id") or "video"), u))
+
     if len(entries) < 2:
         return None
-    declared = data.get("playlist_count")
-    total = declared if isinstance(declared, int) and declared >= len(entries) else len(entries)
-    return PlaylistInfo(str(data.get("title") or "Playlist"), entries, total, _is_mixed(url))
+    total = declared_total if declared_total >= len(entries) else len(entries)
+    return PlaylistInfo(title or "Playlist", entries, total, _is_mixed(url))
 
 
 def _login_wall(err: str) -> bool:
@@ -179,6 +251,7 @@ async def download(url: str, dest_dir: Path, on_progress, on_status=None, audio:
         has_cookies = bool(cookies)
         cmd = [
             *YTDLP, "--no-playlist", "--playlist-items", "1", "--match-filter", "!is_live",
+            "--concurrent-fragments", str(config.YTDL_CONCURRENT_FRAGMENTS),
             "--progress", "--newline",
             "--progress-template", "download:PROG %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s",
             "--print", "playlist:PLAYLIST %(id)s",

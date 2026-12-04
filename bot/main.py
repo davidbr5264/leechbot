@@ -22,10 +22,10 @@ HELP = (
     "<b>Supported Inputs</b>\n"
     "• <b>Direct URLs</b> — fetched and uploaded at full speed\n"
     f"• <b>Video Sites</b> — H.264/AAC MP4 (up to <code>{config.YTDL_MAX_HEIGHT}p</code>), MP3, or native M4A/Opus\n"
-    "• <b>Playlists</b> — individual items or grouped albums\n"
-    "• <b>Telegram Media</b> — forward/send files (<code>≤ 20 MB</code>) to convert or rename\n\n"
+    "• <b>Playlists</b> — full playlists or custom ranges (e.g. <code>1-25</code>, <code>51-100</code>)\n"
+    f"• <b>Telegram Media</b> — forward/send files (up to <code>{human_size(config.MAX_FILE_SIZE)}</code>) to convert or rename\n\n"
     "<b>Inline Modifiers</b>\n"
-    "<code>link | custom_name.ext [doc] [video|audio|native] [batch]</code>\n\n"
+    "<code>link | custom_name.ext [1-25] [doc] [video|audio|native] [batch]</code>\n\n"
     "<b>Commands</b>\n"
     "• /mode — default action for video links (<i>ask / video / audio / native</i>)\n"
     "• /batch — toggle album grouping (up to 10 items) for playlists\n"
@@ -251,7 +251,10 @@ def _question_text(p: Pending) -> str:
             f"<code>{esc(p.url[:110])}</code>"
         )
     info, n = p.info, len(p.info.entries)
-    size = f"<code>{n}</code> videos"
+    if info.slice_label:
+        size = f"<code>{n}</code> selected (range <code>{esc(info.slice_label)}</code> of <code>{info.total}</code>)"
+    else:
+        size = f"<code>{n}</code> videos"
     delivery = "grouped into albums of up to 10" if p.batch else "individually"
     lines = [
         f"📑 <b>{esc(info.title[:80])}</b>",
@@ -274,9 +277,10 @@ async def _queue_ytdl(status: tg_api.BotMessage, url: str, chat_id: int, name, a
         if playlist
         else f"{kind}\n"
     )
-    await safe_edit(status, head + jobs.queue_text())
+    jid = jobs.next_job_id()
+    await safe_edit(status, head + jobs.queue_text(), buttons=jobs.cancel_button(jid))
     jobs.submit(
-        "ytdl", url, chat_id, status, name=name, as_document=as_document,
+        "ytdl", url, chat_id, status, job_id=jid, name=name, as_document=as_document,
         audio=audio, native_audio=native_audio, batch=batch, playlist=playlist,
     )
 
@@ -287,7 +291,8 @@ def _queue_full_text() -> str:
 
 async def handle_url(chat_id: int, url: str, name: str | None = None, force: str | None = None,
                      as_document: bool = False, audio: bool | None = None,
-                     native_audio: bool = False, batch: bool | None = None) -> None:
+                     native_audio: bool = False, batch: bool | None = None,
+                     slice_spec: str | None = None) -> None:
     if jobs.is_full():
         await tg_api.send_message(chat_id, _queue_full_text(), delete_after=config.AUTO_DELETE_ERROR_DELAY)
         return
@@ -301,11 +306,14 @@ async def handle_url(chat_id: int, url: str, name: str | None = None, force: str
                     fname = esc(name or head.filename or "file")
                     fsize = f"  ·  <code>{human_size(head.size)}</code>" if head.size else ""
                     label = f"📎 <b>{fname}</b>{fsize}\n"
-                await safe_edit(status, label + jobs.queue_text())
-                jobs.submit("leech", url, chat_id, status, name=name, as_document=as_document)
+                jid = jobs.next_job_id()
+                await safe_edit(status, label + jobs.queue_text(), buttons=jobs.cancel_button(jid))
+                jobs.submit("leech", url, chat_id, status, job_id=jid, name=name, as_document=as_document)
                 return
 
             info = await ytdlp.probe_playlist(url) if ytdlp.may_be_playlist(url) else None
+            if info is not None and slice_spec:
+                info = ytdlp.apply_playlist_slice(info, slice_spec)
 
         mode = get_mode()
         use_batch = get_batch() if batch is None else batch
@@ -390,16 +398,19 @@ async def cmd_text(msg: dict, text: str) -> None:
         await tg_api.send_message(
             chat_id,
             "👋 <b>Send a Link to Get Started</b>\n"
-            "Paste a direct download URL, a video/playlist link, or forward a file (≤ 20 MB).\n"
+            f"Paste a direct download URL, a video/playlist link, or forward a file (up to {human_size(config.MAX_FILE_SIZE)}).\n"
             "<i>Type /help to see all options and commands.</i>",
             delete_after=config.AUTO_DELETE_NOTICE_DELAY,
         )
         return
 
     async def run() -> None:
-        for url, name, flag_tokens in items:
+        for url, name, flag_tokens, slice_spec in items:
             as_doc, audio, native, batch = _parse_inline_flags(flag_tokens)
-            await handle_url(chat_id, url, name, as_document=as_doc, audio=audio, native_audio=native, batch=batch)
+            await handle_url(
+                chat_id, url, name, as_document=as_doc, audio=audio,
+                native_audio=native, batch=batch, slice_spec=slice_spec,
+            )
 
     bg(run())
 
@@ -413,11 +424,11 @@ async def handle_tg_media(msg: dict, caption: str = "") -> None:
         await tg_api.send_message(chat_id, _queue_full_text(), delete_after=config.AUTO_DELETE_ERROR_DELAY)
         return
     size = int(media_obj.get("file_size") or 0)
-    if size > config.BOT_API_MAX_DOWNLOAD:
+    if size > config.MAX_DOWNLOAD:
         await tg_api.send_message(
             chat_id,
-            "❌ <b>File Exceeds 20 MB Limit</b>\n"
-            f"Telegram Bot API caps incoming downloads at <code>20 MB</code> (this file is <code>{human_size(size)}</code>).",
+            "❌ <b>File Exceeds Size Limit</b>\n"
+            f"Maximum download size is <code>{human_size(config.MAX_DOWNLOAD)}</code> (this file is <code>{human_size(size)}</code>).",
             delete_after=config.AUTO_DELETE_ERROR_DELAY,
         )
         return
@@ -429,11 +440,16 @@ async def handle_tg_media(msg: dict, caption: str = "") -> None:
     if not Path(custom_name).suffix and Path(orig_name).suffix:
         custom_name += Path(orig_name).suffix
 
-    status = await tg_api.send_message(chat_id, f"📎 <b>{esc(custom_name)}</b>\n{jobs.queue_text()}")
+    jid = jobs.next_job_id()
+    status = await tg_api.send_message(
+        chat_id,
+        f"📎 <b>{esc(custom_name)}</b>\n{jobs.queue_text()}",
+        buttons=jobs.cancel_button(jid),
+    )
     jobs.submit(
         "tg_file", custom_name, chat_id, status,
-        name=custom_name, as_document=as_doc,
-        tg_file_id=media_obj["file_id"], tg_file_size=size,
+        job_id=jid, name=custom_name, as_document=as_doc,
+        tg_msg_id=int(msg.get("message_id") or 0), tg_file_size=size,
     )
 
 
@@ -446,11 +462,12 @@ async def _forced(msg: dict, text: str, force: str) -> None:
         return
     right_tokens = right.split()
     as_doc, audio, native, batch = _parse_inline_flags(tokens[1:] + right_tokens)
-    name_words = [t for t in right_tokens if t.lower() not in net.INLINE_FLAGS]
+    slice_spec = next((t for t in (tokens[1:] + right_tokens) if ytdlp.is_slice_spec(t)), None)
+    name_words = [t for t in right_tokens if t.lower() not in net.INLINE_FLAGS and t != slice_spec]
     name = " ".join(name_words).strip() or None
     bg(handle_url(
         chat_id, tokens[0], name if force == "direct" else None,
-        force=force, as_document=as_doc, audio=audio, native_audio=native, batch=batch,
+        force=force, as_document=as_doc, audio=audio, native_audio=native, batch=batch, slice_spec=slice_spec,
     ))
 
 
@@ -628,6 +645,21 @@ async def on_message(msg: dict) -> None:
             await tg_api.delete_message(chat_id, msg_id)
 
 
+async def cb_job_cancel(cq: dict) -> None:
+    cq_id, _chat_id, _msg_id = _cb_target(cq)
+    target = cq["data"].partition(":")[2]
+    if not target.isdigit():
+        await tg_api.answer_callback(cq_id)
+        return
+    outcome = await jobs.cancel_by_id(int(target))
+    if outcome == "active":
+        await tg_api.answer_callback(cq_id, "Cancelling job…")
+    elif outcome == "queued":
+        await tg_api.answer_callback(cq_id, "Removed from queue")
+    else:
+        await tg_api.answer_callback(cq_id, "Job already finished")
+
+
 async def on_callback(cq: dict) -> None:
     if (cq.get("from") or {}).get("id") != config.OWNER_ID:
         return
@@ -638,6 +670,8 @@ async def on_callback(cq: dict) -> None:
         await cb_mode(cq)
     elif data.startswith("qdel:"):
         await cb_queue(cq)
+    elif data.startswith("jcancel:"):
+        await cb_job_cancel(cq)
 
 
 async def _poll_loop(stop: asyncio.Event) -> None:

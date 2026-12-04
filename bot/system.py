@@ -26,7 +26,8 @@ def _child_setup() -> None:
 
 @contextlib.asynccontextmanager
 async def running(cmd: list[str], *, stdin=None, stdout=asyncio.subprocess.PIPE,
-                  stderr=asyncio.subprocess.STDOUT, scratch: Path | None = None, limit: int = 1 << 20):
+                  stderr=asyncio.subprocess.STDOUT, scratch: Path | None = None,
+                  limit: int = 1 << 20, graceful: bool = True):
     env = None
     if scratch is not None:
         scratch.mkdir(parents=True, exist_ok=True)
@@ -38,8 +39,19 @@ async def running(cmd: list[str], *, stdin=None, stdout=asyncio.subprocess.PIPE,
         yield proc
     finally:
         if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
+            if graceful:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.5)
+                except asyncio.TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    await proc.wait()
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
 
 
 async def capture(cmd: list[str], timeout: float | None = None) -> tuple[int | None, bytes]:

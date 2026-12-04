@@ -137,6 +137,8 @@ LIMITS=(
   "MAX_DOWNLOAD_MB|Max size of a whole download, MB|^([1-9][0-9]{2,5})$"
   "MIN_FREE_RAM_MB|Wait for this much free RAM before heavy jobs, MB|^([0-9]|[1-9][0-9]{1,2}|[1-7][0-9]{3}|8000)$"
   "YTDL_MAX_HEIGHT|Highest video resolution yt-dlp may download|^(144|240|360|480|720|1080|1440|2160|4320)$"
+  "YTDL_CONCURRENT_FRAGMENTS|Parallel yt-dlp HLS/DASH fragment downloads (1-16)|^([1-9]|1[0-6])$"
+  "MTPROTO_UPLOAD_WORKERS|Parallel MTProto upload workers (1-8)|^([1-8])$"
   "MAX_QUEUE|Max jobs waiting in the queue|^([1-9]|[1-9][0-9]|100)$"
   "YTDL_TRANSCODE|Re-encode VP9/AV1 video to H.264 (1 = yes, 0 = never)|^(0|1)$"
   "YTDL_SORT|Extra yt-dlp format sort, e.g. res:720 ('default' to clear)|^([A-Za-z0-9:,+~*._-]+)$"
