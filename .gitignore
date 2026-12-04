@@ -1,0 +1,10 @@
+.env
+cookies.txt
+*.session*
+venv/
+__pycache__/
+*.pyc
+.prefs.json
+.active_job.json
+.first-run
+.source
